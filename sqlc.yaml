@@ -1,0 +1,19 @@
+version: "2"
+sql:
+  - engine: "postgresql"
+    queries: "internal/connector/db/queries"
+    schema:
+      - "../products/internal/connector/db/migrations/001_create_products.sql"
+      - "internal/connector/db/migrations/001_create_inventory.sql"
+    gen:
+      go:
+        package: "sqlc"
+        out: "internal/connector/db/sqlc"
+        emit_json_tags: true
+        emit_prepared_queries: true
+        emit_empty_slices: true
+        emit_interface: true
+        overrides:
+          - db_type: "pg_catalog.numeric"
+            go_type: "float64"
+        sql_package: "database/sql"
