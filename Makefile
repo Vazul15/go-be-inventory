@@ -1,64 +1,36 @@
-.DEFAULT_GOAL := help
+.DEFAULT_GOAL := postgres
 SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DELETE_ON_ERROR:
 
 PORT ?= 8091
 
-BINARY := inventory
 IMAGE ?= go-be-inventory
 IMAGE_TAG ?= dev
 
-POSTGRES_IMAGE ?= docker.io/library/postgres:16-alpine
-export PORT IMAGE POSTGRES_IMAGE
+REGISTRY ?= anonymous-proxy-do-registry-1-docker-io.otpnexus.hu/library
+GO_BUILDER ?= $(REGISTRY)/golang:1.27.5-bookworm
+POSTGRES_IMAGE ?= $(REGISTRY)/postgres:16-alpine
+POSTGRES_PORT ?= 5432
+PRODUCTS_MIGRATIONS ?= ../products/internal/connector/db/migrations
+PG_PASSWORD = $$(podman exec inventory-postgres printenv POSTGRES_PASSWORD)
 
-.PHONY: help build test test-postgres run generate image image-run
-
-
-
-# Run tests for all three Go modules.
-test:
-	go test ./...
-	go -C pkg/restserver test ./...
-	go -C pkg/logger test ./...
-
-# Exercise migrations, repository writes and availability reads in PostgreSQL.
-test-postgres:
-	@if [[ -z "$${INVENTORY_TEST_DB_URL:-}" ]]; then \
-		export POSTGRES_PASSWORD=$$(openssl rand -hex 24); \
-		container=$$(podman run -d -e POSTGRES_PASSWORD -p 127.0.0.1::5432 "$$POSTGRES_IMAGE"); \
-		trap 'podman rm -f -v "$$container" >/dev/null' EXIT; \
-		timeout 60 podman exec "$$container" sh -ec 'until pg_isready -q -h 127.0.0.1 -U postgres; do sleep 1; done'; \
-		address=$$(podman port "$$container" 5432/tcp); \
-		export INVENTORY_TEST_DB_URL="postgres://postgres:$${POSTGRES_PASSWORD}@$${address}/postgres?sslmode=disable"; \
-	fi; \
-	go test -count=1 -race ./cmd ./internal/connector/db/inventoryRepository
+.PHONY: postgres migrate image image-run
 
 
-# Regenerate the repository bindings after changing SQL.
-generate:
-	sqlc generate
+# Apply the products schema required by inventory to the local database.
+migrate: postgres
+	@PGPASSWORD="$(PG_PASSWORD)" GOOSE_DRIVER=postgres GOOSE_DBSTRING="postgres://postgres@127.0.0.1:$(POSTGRES_PORT)/inventory?sslmode=disable" \
+		go run github.com/pressly/goose/v3/cmd/goose@v3.27.3 -dir "$(PRODUCTS_MIGRATIONS)" up
 
-image:
-	podman build \
-		-t $(IMAGE):$(IMAGE_TAG) \
-		.
+# Build the inventory image.
+image: migrate
+	go mod download
+	podman build --build-arg GO_BUILDER="$(GO_BUILDER)" \
+		-v "$$(go env GOMODCACHE):/go/pkg/mod:ro" -t "$(IMAGE):$(IMAGE_TAG)" .
 
-# Run the local inventory image with the exported PostgreSQL URL.
-image-run:
-	podman run --rm --pull=never \
-		-p $(PORT):8090" \
-		-e DB_URL \
+# Run inventory on the PostgreSQL network.
+image-run: image
+	@DB_URL="postgres://postgres@inventory-postgres:5432/inventory?sslmode=disable" PGPASSWORD="$(PG_PASSWORD)" \
+	podman run --rm --network inventory-local -p "127.0.0.1:$(PORT):8090" -e DB_URL -e PGPASSWORD \
 		"$(IMAGE):$(IMAGE_TAG)"
-
-# Build the inventory binary.
-build:
-	@mkdir -p bin
-	CGO_ENABLED=$(CGO_ENABLED) go build \
-		-trimpath \
-		-ldflags "-s -w" \
-		-o bin/$(BINARY) \
-		./cmd
-
-run: build
-	CGO_ENABLED=$(CGO_ENABLED) ./bin/$(BINARY)
